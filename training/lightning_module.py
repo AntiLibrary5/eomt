@@ -9,20 +9,13 @@
 # ---------------------------------------------------------------
 
 import math
-from typing import Optional, cast
+from typing import Optional
 import lightning
 from lightning.fabric.utilities import rank_zero_info
 import torch
 import torch.nn as nn
 from torch.optim import AdamW
 from torchmetrics.classification import MulticlassJaccardIndex
-from torchmetrics.detection import PanopticQuality, MeanAveragePrecision
-from torchmetrics.functional.detection._panoptic_quality_common import (
-    _prepocess_inputs,
-    _Color,
-    _get_color_areas,
-    _calculate_iou,
-)
 import wandb
 from PIL import Image
 import matplotlib.colors as mcolors
@@ -31,7 +24,6 @@ import io
 import matplotlib.pyplot as plt
 import numpy as np
 from torch.nn.functional import interpolate
-from torchvision.transforms.v2.functional import pad
 
 from training.two_stage_warmup_poly_schedule import TwoStageWarmupPolySchedule
 
@@ -219,7 +211,7 @@ class LightningModule(lightning.LightningModule):
                     on_step=True,
                 )
 
-    def init_metrics_semantic(self, ignore_idx, num_blocks):
+    def init_metrics(self, ignore_idx, num_blocks):
         self.metrics = nn.ModuleList(
             [
                 MulticlassJaccardIndex(
@@ -232,26 +224,8 @@ class LightningModule(lightning.LightningModule):
             ]
         )
 
-    def init_metrics_instance(self, num_blocks):
-        self.metrics = nn.ModuleList(
-            [MeanAveragePrecision(iou_type="segm") for _ in range(num_blocks)]
-        )
-
-    def init_metrics_panoptic(self, thing_classes, stuff_classes, num_blocks):
-        self.metrics = nn.ModuleList(
-            [
-                PanopticQuality(
-                    thing_classes,
-                    stuff_classes + [self.num_classes],
-                    return_sq_and_rq=True,
-                    return_per_class=True,
-                )
-                for _ in range(num_blocks)
-            ]
-        )
-
     @torch.compiler.disable
-    def update_metrics_semantic(
+    def update_metrics(
         self,
         preds: list[torch.Tensor],
         targets: list[torch.Tensor],
@@ -259,118 +233,6 @@ class LightningModule(lightning.LightningModule):
     ):
         for i in range(len(preds)):
             self.metrics[block_idx].update(preds[i][None, ...], targets[i][None, ...])
-
-    @torch.compiler.disable
-    def update_metrics_instance(
-        self,
-        preds: list[dict],
-        targets: list[dict],
-        block_idx,
-    ):
-        self.metrics[block_idx].update(preds, targets)
-
-    @torch.compiler.disable
-    def update_metrics_panoptic(
-        self,
-        preds: list[torch.Tensor],
-        targets: list[torch.Tensor],
-        is_crowds: list[torch.Tensor],
-        block_idx,
-    ):
-        for i in range(len(preds)):
-            metric = self.metrics[block_idx]
-            flatten_pred = _prepocess_inputs(
-                metric.things,
-                metric.stuffs,
-                preds[i][None, ...],
-                metric.void_color,
-                metric.allow_unknown_preds_category,
-            )[0]
-            flatten_target = _prepocess_inputs(
-                metric.things,
-                metric.stuffs,
-                targets[i][None, ...],
-                metric.void_color,
-                True,
-            )[0]
-
-            pred_areas = cast(
-                dict[_Color, torch.Tensor], _get_color_areas(flatten_pred)
-            )
-            target_areas = cast(
-                dict[_Color, torch.Tensor], _get_color_areas(flatten_target)
-            )
-            intersection_matrix = torch.transpose(
-                torch.stack((flatten_pred, flatten_target), -1), -1, -2
-            )
-            intersection_areas = cast(
-                dict[tuple[_Color, _Color], torch.Tensor],
-                _get_color_areas(intersection_matrix),
-            )
-
-            pred_segment_matched = set()
-            target_segment_matched = set()
-            for pred_color, target_color in intersection_areas:
-                if is_crowds[i][target_color[1]]:
-                    continue
-                if target_color == metric.void_color:
-                    continue
-                if pred_color[0] != target_color[0]:
-                    continue
-                iou = _calculate_iou(
-                    pred_color,
-                    target_color,
-                    pred_areas,
-                    target_areas,
-                    intersection_areas,
-                    metric.void_color,
-                )
-                continuous_id = metric.cat_id_to_continuous_id[target_color[0]]
-                if iou > 0.5:
-                    pred_segment_matched.add(pred_color)
-                    target_segment_matched.add(target_color)
-                    metric.iou_sum[continuous_id] += iou
-                    metric.true_positives[continuous_id] += 1
-
-            false_negative_colors = set(target_areas) - target_segment_matched
-            false_positive_colors = set(pred_areas) - pred_segment_matched
-
-            false_negative_colors.discard(metric.void_color)
-            false_positive_colors.discard(metric.void_color)
-
-            for target_color in list(false_negative_colors):
-                void_target_area = intersection_areas.get(
-                    (metric.void_color, target_color), 0
-                )
-                if void_target_area / target_areas[target_color] > 0.5:
-                    false_negative_colors.discard(target_color)
-
-            crowd_by_cat_id = {}
-            for false_negative_color in false_negative_colors:
-                if is_crowds[i][false_negative_color[1]]:
-                    crowd_by_cat_id[false_negative_color[0]] = false_negative_color[1]
-                    continue
-
-                continuous_id = metric.cat_id_to_continuous_id[false_negative_color[0]]
-                metric.false_negatives[continuous_id] += 1
-
-            for pred_color in list(false_positive_colors):
-                pred_void_crowd_area = intersection_areas.get(
-                    (pred_color, metric.void_color), 0
-                )
-
-                if pred_color[0] in crowd_by_cat_id:
-                    crowd_color = (pred_color[0], crowd_by_cat_id[pred_color[0]])
-                    pred_void_crowd_area += intersection_areas.get(
-                        (pred_color, crowd_color), 0
-                    )
-
-                if pred_void_crowd_area / pred_areas[pred_color] > 0.5:
-                    false_positive_colors.discard(pred_color)
-
-            for false_positive_color in false_positive_colors:
-                continuous_id = metric.cat_id_to_continuous_id[false_positive_color[0]]
-                metric.false_positives[continuous_id] += 1
 
     def block_postfix(self, block_idx):
         if not self.network.masked_attn_enabled:
@@ -381,7 +243,7 @@ class LightningModule(lightning.LightningModule):
             else ""
         )
 
-    def _on_eval_epoch_end_semantic(self, log_prefix, log_per_class=False):
+    def on_eval_epoch_end(self, log_prefix, log_per_class=False):
         for i, metric in enumerate(self.metrics):  # type: ignore
             iou_per_class = metric.compute()
             metric.reset()
@@ -400,129 +262,14 @@ class LightningModule(lightning.LightningModule):
                 iou_all,
             )
 
-    def _on_eval_epoch_end_instance(self, log_prefix):
-        for i, metric in enumerate(self.metrics):  # type: ignore
-            results = metric.compute()
-            metric.reset()
-
-            block_postfix = self.block_postfix(i)
-            self.log(
-                f"metrics/{log_prefix}_ap_all{block_postfix}",
-                results["map"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_small_all{block_postfix}",
-                results["map_small"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_medium_all{block_postfix}",
-                results["map_medium"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_large_all{block_postfix}",
-                results["map_large"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_50_all{block_postfix}",
-                results["map_50"],
-            )
-            self.log(
-                f"metrics/{log_prefix}_ap_75_all{block_postfix}",
-                results["map_75"],
-            )
-
-    def _on_eval_epoch_end_panoptic(self, log_prefix, log_per_class=False):
-        for i, metric in enumerate(self.metrics):  # type: ignore
-            result = metric.compute()[:-1]
-            metric.reset()
-
-            pq, sq, rq = result[:, 0], result[:, 1], result[:, 2]
-
-            block_postfix = self.block_postfix(i)
-            if log_per_class:
-                for class_idx in range(len(pq)):
-                    self.log(
-                        f"metrics/{log_prefix}_pq_class_{class_idx}{block_postfix}",
-                        pq[class_idx],
-                    )
-                    self.log(
-                        f"metrics/{log_prefix}_sq_class_{class_idx}{block_postfix}",
-                        sq[class_idx],
-                    )
-                    self.log(
-                        f"metrics/{log_prefix}_rq_class_{class_idx}{block_postfix}",
-                        rq[class_idx],
-                    )
-
-            self.log(
-                f"metrics/{log_prefix}_pq_all{block_postfix}",
-                pq.mean(),
-            )
-            self.log(f"metrics/{log_prefix}_sq_all{block_postfix}", sq.mean())
-            self.log(f"metrics/{log_prefix}_rq_all{block_postfix}", rq.mean())
-
-            num_things = len(metric.things)
-            pq_things, sq_things, rq_things = (
-                result[:num_things, 0],
-                result[:num_things, 1],
-                result[:num_things, 2],
-            )
-            pq_stuff, sq_stuff, rq_stuff = (
-                result[num_things:, 0],
-                result[num_things:, 1],
-                result[num_things:, 2],
-            )
-
-            self.log(
-                f"metrics/{log_prefix}_pq_things{block_postfix}",
-                pq_things.mean(),
-            )
-            self.log(
-                f"metrics/{log_prefix}_sq_things{block_postfix}",
-                sq_things.mean(),
-            )
-            self.log(
-                f"metrics/{log_prefix}_rq_things{block_postfix}",
-                rq_things.mean(),
-            )
-            self.log(
-                f"metrics/{log_prefix}_pq_stuff{block_postfix}",
-                pq_stuff.mean(),
-            )
-            self.log(
-                f"metrics/{log_prefix}_sq_stuff{block_postfix}",
-                sq_stuff.mean(),
-            )
-            self.log(
-                f"metrics/{log_prefix}_rq_stuff{block_postfix}",
-                rq_stuff.mean(),
-            )
-
-    def _on_eval_end_semantic(self, log_prefix):
+    def on_eval_end(self, log_prefix):
         if not self.trainer.sanity_checking:
             rank_zero_info(
                 f"{bold_green}mIoU: {self.trainer.callback_metrics[f'metrics/{log_prefix}_iou_all'] * 100:.1f}{reset}"
             )
 
-    def _on_eval_end_instance(self, log_prefix):
-        if not self.trainer.sanity_checking:
-            rank_zero_info(
-                f"{bold_green}mAP All: {self.trainer.callback_metrics[f'metrics/{log_prefix}_ap_all'] * 100:.1f} | "
-                f"mAP Small: {self.trainer.callback_metrics[f'metrics/{log_prefix}_ap_small_all'] * 100:.1f} | "
-                f"mAP Medium: {self.trainer.callback_metrics[f'metrics/{log_prefix}_ap_medium_all'] * 100:.1f} | "
-                f"mAP Large: {self.trainer.callback_metrics[f'metrics/{log_prefix}_ap_large_all'] * 100:.1f}{reset}"
-            )
-
-    def _on_eval_end_panoptic(self, log_prefix):
-        if not self.trainer.sanity_checking:
-            rank_zero_info(
-                f"{bold_green}PQ All: {self.trainer.callback_metrics[f'metrics/{log_prefix}_pq_all'] * 100:.1f} | "
-                f"PQ Things: {self.trainer.callback_metrics[f'metrics/{log_prefix}_pq_things'] * 100:.1f} | "
-                f"PQ Stuff: {self.trainer.callback_metrics[f'metrics/{log_prefix}_pq_stuff'] * 100:.1f}{reset}"
-            )
-
     @torch.compiler.disable
-    def plot_semantic(
+    def plot_predictions(
         self,
         img,
         target,
@@ -587,7 +334,7 @@ class LightningModule(lightning.LightningModule):
         self.trainer.logger.experiment.log({name: [wandb.Image(Image.open(buf))]})
 
     @torch.compiler.disable
-    def scale_img_size_semantic(self, size: tuple[int, int]):
+    def scale_img_size(self, size: tuple[int, int]):
         factor = max(
             self.img_size[0] / size[0],
             self.img_size[1] / size[1],
@@ -596,12 +343,12 @@ class LightningModule(lightning.LightningModule):
         return [round(s * factor) for s in size]
 
     @torch.compiler.disable
-    def window_imgs_semantic(self, imgs):
+    def window_imgs(self, imgs):
         crops, origins = [], []
 
         for i in range(len(imgs)):
             img = imgs[i]
-            new_h, new_w = self.scale_img_size_semantic(img.shape[-2:])
+            new_h, new_w = self.scale_img_size(img.shape[-2:])
             pil_img = Image.fromarray(img.permute(1, 2, 0).cpu().numpy())
             resized_img = pil_img.resize((new_w, new_h), Image.BILINEAR)
             resized_img = (
@@ -625,10 +372,10 @@ class LightningModule(lightning.LightningModule):
 
         return torch.stack(crops), origins
 
-    def revert_window_logits_semantic(self, crop_logits, origins, img_sizes):
+    def revert_window_logits(self, crop_logits, origins, img_sizes):
         logit_sums, logit_counts = [], []
         for size in img_sizes:
-            h, w = self.scale_img_size_semantic(size)
+            h, w = self.scale_img_size(size)
             logit_sums.append(
                 torch.zeros((crop_logits.shape[1], h, w), device=crop_logits.device)
             )
@@ -654,7 +401,7 @@ class LightningModule(lightning.LightningModule):
         ]
 
     @staticmethod
-    def to_per_pixel_logits_semantic(
+    def to_per_pixel_logits(
         mask_logits: torch.Tensor, class_logits: torch.Tensor
     ):
         return torch.einsum(
@@ -665,7 +412,7 @@ class LightningModule(lightning.LightningModule):
 
     @staticmethod
     @torch.compiler.disable
-    def to_per_pixel_targets_semantic(
+    def to_per_pixel_targets(
         targets: list[dict],
         ignore_idx,
     ):
@@ -680,147 +427,6 @@ class LightningModule(lightning.LightningModule):
 
             for i, mask in enumerate(target["masks"]):
                 per_pixel_target[mask] = target["labels"][i]
-
-            per_pixel_targets.append(per_pixel_target)
-
-        return per_pixel_targets
-
-    def scale_img_size_instance_panoptic(self, size: tuple[int, int]):
-        factor = min(
-            self.img_size[0] / size[0],
-            self.img_size[1] / size[1],
-        )
-
-        return [round(s * factor) for s in size]
-
-    @torch.compiler.disable
-    def resize_and_pad_imgs_instance_panoptic(self, imgs):
-        transformed_imgs = []
-
-        for img in imgs:
-            new_h, new_w = self.scale_img_size_instance_panoptic(img.shape[-2:])
-
-            pil_img = Image.fromarray(img.permute(1, 2, 0).cpu().numpy())
-            pil_img = pil_img.resize((new_w, new_h), Image.BILINEAR)
-            resized_img = (
-                torch.from_numpy(np.array(pil_img)).permute(2, 0, 1).to(img.device)
-            )
-
-            pad_h = max(0, self.img_size[-2] - resized_img.shape[-2])
-            pad_w = max(0, self.img_size[-1] - resized_img.shape[-1])
-            padding = [0, 0, pad_w, pad_h]
-
-            padded_img = pad(resized_img, padding)
-
-            transformed_imgs.append(padded_img)
-
-        return torch.stack(transformed_imgs)
-
-    @torch.compiler.disable
-    def revert_resize_and_pad_logits_instance_panoptic(
-        self, transformed_logits, img_sizes
-    ):
-        logits = []
-        for i in range(len(transformed_logits)):
-            scaled_size = self.scale_img_size_instance_panoptic(img_sizes[i])
-            logits_i = transformed_logits[i][:, : scaled_size[0], : scaled_size[1]]
-            logits_i = interpolate(
-                logits_i[None, ...],
-                img_sizes[i],
-                mode="bilinear",
-            )[0]
-            logits.append(logits_i)
-
-        return logits
-
-    def to_per_pixel_preds_panoptic(
-        self, mask_logits_list, class_logits, stuff_classes, mask_thresh, overlap_thresh
-    ):
-        scores, classes = class_logits.softmax(dim=-1).max(-1)
-        preds_list = []
-
-        for i in range(len(mask_logits_list)):
-            preds = -torch.ones(
-                (*mask_logits_list[i].shape[-2:], 2),
-                dtype=torch.long,
-                device=class_logits.device,
-            )
-            preds[:, :, 0] = self.num_classes
-
-            keep = classes[i].ne(class_logits.shape[-1] - 1) & (scores[i] > mask_thresh)
-            if not keep.any():
-                preds_list.append(preds)
-                continue
-
-            masks = mask_logits_list[i].sigmoid()
-            segments = -torch.ones(
-                *masks.shape[-2:],
-                dtype=torch.long,
-                device=class_logits.device,
-            )
-
-            mask_ids = (scores[i][keep][..., None, None] * masks[keep]).argmax(0)
-            stuff_segment_ids, segment_id = {}, 0
-            segment_and_class_ids = []
-
-            for k, class_id in enumerate(classes[i][keep].tolist()):
-                orig_mask = masks[keep][k] >= 0.5
-                new_mask = mask_ids == k
-                final_mask = orig_mask & new_mask
-
-                orig_area = orig_mask.sum().item()
-                new_area = new_mask.sum().item()
-                final_area = final_mask.sum().item()
-                if (
-                    orig_area == 0
-                    or new_area == 0
-                    or final_area == 0
-                    or new_area / orig_area < overlap_thresh
-                ):
-                    continue
-
-                if class_id in stuff_classes:
-                    if class_id in stuff_segment_ids:
-                        segments[final_mask] = stuff_segment_ids[class_id]
-                        continue
-                    else:
-                        stuff_segment_ids[class_id] = segment_id
-
-                segments[final_mask] = segment_id
-                segment_and_class_ids.append((segment_id, class_id))
-
-                segment_id += 1
-
-            for segment_id, class_id in segment_and_class_ids:
-                segment_mask = segments == segment_id
-                preds[:, :, 0] = torch.where(segment_mask, class_id, preds[:, :, 0])
-                preds[:, :, 1] = torch.where(segment_mask, segment_id, preds[:, :, 1])
-
-            preds_list.append(preds)
-
-        return preds_list
-
-    @staticmethod
-    @torch.compiler.disable
-    def to_per_pixel_targets_panoptic(targets: list[dict]):
-        per_pixel_targets = []
-        for target in targets:
-            per_pixel_target = -torch.ones(
-                (*target["masks"].shape[-2:], 2),
-                dtype=target["labels"].dtype,
-                device=target["labels"].device,
-            )
-
-            for i, mask in enumerate(target["masks"]):
-                per_pixel_target[:, :, 0] = torch.where(
-                    mask, target["labels"][i], per_pixel_target[:, :, 0]
-                )
-
-                per_pixel_target[:, :, 1] = torch.where(
-                    mask,
-                    torch.tensor(i, device=target["masks"].device),
-                    per_pixel_target[:, :, 1],
-                )
 
             per_pixel_targets.append(per_pixel_target)
 

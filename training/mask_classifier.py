@@ -12,7 +12,7 @@ from training.mask_classification_loss import MaskClassificationLoss
 from training.lightning_module import LightningModule
 
 
-class MaskClassificationSemantic(LightningModule):
+class MaskClassifier(LightningModule):
     def __init__(
         self,
         network: nn.Module,
@@ -60,7 +60,6 @@ class MaskClassificationSemantic(LightningModule):
         self.ignore_idx = ignore_idx
         self.mask_thresh = mask_thresh
         self.overlap_thresh = overlap_thresh
-        self.stuff_classes = range(num_classes)
 
         self.criterion = MaskClassificationLoss(
             num_points=num_points,
@@ -73,7 +72,7 @@ class MaskClassificationSemantic(LightningModule):
             no_object_coefficient=no_object_coefficient,
         )
 
-        self.init_metrics_semantic(ignore_idx, self.network.num_blocks + 1 if self.network.masked_attn_enabled else 1)
+        self.init_metrics(ignore_idx, self.network.num_blocks + 1 if self.network.masked_attn_enabled else 1)
 
     def eval_step(
         self,
@@ -84,27 +83,27 @@ class MaskClassificationSemantic(LightningModule):
         imgs, targets = batch
 
         img_sizes = [img.shape[-2:] for img in imgs]
-        crops, origins = self.window_imgs_semantic(imgs)
+        crops, origins = self.window_imgs(imgs)
         mask_logits_per_layer, class_logits_per_layer = self(crops)
 
-        targets = self.to_per_pixel_targets_semantic(targets, self.ignore_idx)
+        targets = self.to_per_pixel_targets(targets, self.ignore_idx)
 
         for i, (mask_logits, class_logits) in enumerate(
             list(zip(mask_logits_per_layer, class_logits_per_layer))
         ):
             mask_logits = F.interpolate(mask_logits, self.img_size, mode="bilinear")
-            crop_logits = self.to_per_pixel_logits_semantic(mask_logits, class_logits)
-            logits = self.revert_window_logits_semantic(crop_logits, origins, img_sizes)
+            crop_logits = self.to_per_pixel_logits(mask_logits, class_logits)
+            logits = self.revert_window_logits(crop_logits, origins, img_sizes)
 
-            self.update_metrics_semantic(logits, targets, i)
+            self.update_metrics(logits, targets, i)
 
             if batch_idx == 0:
-                self.plot_semantic(
+                self.plot_predictions(
                     imgs[0], targets[0], logits[0], log_prefix, i, batch_idx
                 )
 
     def on_validation_epoch_end(self):
-        self._on_eval_epoch_end_semantic("val")
+        self.on_eval_epoch_end("val")
 
     def on_validation_end(self):
-        self._on_eval_end_semantic("val")
+        self.on_eval_end("val")

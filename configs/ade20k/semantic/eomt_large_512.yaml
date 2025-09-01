@@ -7,7 +7,7 @@ trainer:
       project: "eomt"
       name: "ade20k_semantic_eomt_large_512"
 model:
-  class_path: training.mask_classification_semantic.MaskClassificationSemantic
+  class_path: training.mask_classifier.MaskClassifier
   init_args:
     attn_mask_annealing_enabled: True
     attn_mask_annealing_start_steps: [6520, 13040, 19560, 26080]

@@ -89,10 +89,6 @@ class LightningCLI(cli.LightningCLI):
             message=r".*It is recommended to use .* when logging on epoch level in distributed setting to accumulate the metric across devices.*",
         )
         warnings.filterwarnings(
-            "ignore",
-            message=r"^The ``compute`` method of metric PanopticQuality was called before the ``update`` method.*",
-        )
-        warnings.filterwarnings(
             "ignore", message=r"^Grad strides do not match bucket view strides.*"
         )
         warnings.filterwarnings(
@@ -115,10 +111,6 @@ class LightningCLI(cli.LightningCLI):
         parser.link_arguments(
             "data.init_args.num_classes",
             "model.init_args.network.init_args.num_classes",
-        )
-
-        parser.link_arguments(
-            "data.init_args.stuff_classes", "model.init_args.stuff_classes"
         )
 
         parser.link_arguments("data.init_args.img_size", "model.init_args.img_size")
